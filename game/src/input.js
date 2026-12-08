@@ -5,8 +5,15 @@ import { clamp } from './math.js';
 
 const PREVENT_KEYS = new Set(['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']);
 const PASS_KEYS = new Set(['Space', 'KeyJ', 'KeyZ']);
+const THROUGH_KEYS = new Set(['KeyQ']);
 const SHOOT_KEYS = new Set(['ShiftLeft', 'ShiftRight', 'KeyK', 'KeyX']);
-const SWITCH_KEYS = new Set(['KeyE', 'KeyQ']);
+const SWITCH_KEYS = new Set(['KeyE']);
+const PRESS_KEYS = new Set(['KeyF']);
+const STANCE_KEYS = new Map([
+  ['Digit1', 'balanced'],
+  ['Digit2', 'press'],
+  ['Digit3', 'counter'],
+]);
 
 function isShootKey(code, key) {
   return SHOOT_KEYS.has(code) || key === 'Shift';
@@ -24,8 +31,10 @@ export function createInput(canvas, handlers = {}) {
   const heldKeys = new Set();
   let rightMouseDown = false;
   let passPressed = false;
+  let throughPressed = false;
   let shootReleased = false;
   let switchPressed = false;
+  let pendingStance = null;
 
   let pointerX = CANVAS_WIDTH * 0.5;
   let pointerY = CANVAS_HEIGHT * 0.5;
@@ -70,8 +79,10 @@ export function createInput(canvas, handlers = {}) {
     heldKeys.clear();
     rightMouseDown = false;
     passPressed = false;
+    throughPressed = false;
     shootReleased = false;
     switchPressed = false;
+    pendingStance = null;
     aimActive = false;
   }
 
@@ -108,8 +119,16 @@ export function createInput(canvas, handlers = {}) {
     if (PASS_KEYS.has(code)) {
       passPressed = true;
     }
+    if (THROUGH_KEYS.has(code)) {
+      throughPressed = true;
+    }
     if (SWITCH_KEYS.has(code)) {
       switchPressed = true;
+    }
+    if (STANCE_KEYS.has(code)) {
+      const stanceId = STANCE_KEYS.get(code);
+      pendingStance = stanceId;
+      handlers.onSetStance?.(stanceId);
     }
   }
 
@@ -188,14 +207,18 @@ export function createInput(canvas, handlers = {}) {
       moveY *= Math.SQRT1_2;
     }
     const shootHeld = isShootKeyHeld() || rightMouseDown;
+    const teamPressHeld = isHeld('KeyF');
     return {
       moveX,
       moveY,
       sprint: isHeld('KeyR'),
       passPressed,
+      throughPressed,
       shootHeld,
       shootReleased,
       switchPressed,
+      teamPressHeld,
+      stanceChange: pendingStance,
       aimX: aimActive ? pointerX : null,
       aimY: aimActive ? pointerY : null,
       pointerX,
@@ -212,8 +235,10 @@ export function createInput(canvas, handlers = {}) {
   function consumeControls() {
     const out = buildSnapshot();
     passPressed = false;
+    throughPressed = false;
     shootReleased = false;
     switchPressed = false;
+    pendingStance = null;
     return out;
   }
 

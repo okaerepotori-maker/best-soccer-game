@@ -7,6 +7,7 @@ import {
   PHYSICS,
   PITCH,
   ROLE_STATS,
+  TACTICAL_STANCES,
   TEAM_ROSTERS,
   TEAMS,
   TIMERS,
@@ -18,6 +19,12 @@ import {
   findBestPassTarget,
   selectClosestSwitchPlayer,
 } from './ai.js';
+import {
+  computeMomentum,
+  findThroughBallTarget,
+  getStanceProfile,
+  selectSecondManPresser,
+} from './tactics.js';
 import {
   clamp,
   damp,
@@ -128,6 +135,28 @@ function arrangeKickoff(world, kickoffTeam) {
   world.activePlayerId = 4;
   world.passTargetId = 3;
   world.shotCharge = 0;
+  world.activePassArc = null;
+  world.gkDiveState = [null, null];
+}
+
+function setCommentary(world, text, duration = 2.6) {
+  world.commentary = text;
+  world.commentaryTimer = duration;
+}
+
+/**
+ * Set a team's tactical stance ('balanced' | 'press' | 'counter').
+ */
+export function setTacticalStance(world, teamId, stanceId) {
+  const profile = getStanceProfile(stanceId);
+  if (!Array.isArray(world.tactics)) {
+    world.tactics = ['balanced', 'balanced'];
+  }
+  world.tactics[teamId] = profile.id;
+  if (teamId === 0) {
+    setCommentary(world, `TACTICS: ${profile.label}`, 2.1);
+  }
+  return profile.id;
 }
 
 /**
@@ -174,11 +203,25 @@ export function createWorld(seed = DEFAULT_SEED) {
     events: [],
     stats: {
       passes: [0, 0],
+      passesCompleted: [0, 0],
       shots: [0, 0],
       shotsOnTarget: [0, 0],
+      xg: [0, 0],
       tackles: [0, 0],
       possessionTime: [0, 0],
     },
+    tactics: ['balanced', 'balanced'],
+    teamPressActive: false,
+    teamPressId: null,
+    goalLog: [],
+    lastPasserId: [null, null],
+    lastPassClock: [0, 0],
+    lastShotSpeedKmh: 0,
+    commentary: 'FLOODLIGHT CUP LIVE',
+    commentaryTimer: 3.0,
+    activePassArc: null,
+    gkDiveState: [null, null],
+    momentum: 0,
     particles: [],
     kickoffTimer: 0,
     elapsed: 0,
@@ -216,10 +259,24 @@ export function resetMatch(world) {
   world.pausedFromPhase = 'playing';
   world.postCooldown = 0;
   world.lastTeamTouch = [4, 9];
+  world.tactics = world.tactics || ['balanced', 'balanced'];
+  world.teamPressActive = false;
+  world.teamPressId = null;
+  world.goalLog = [];
+  world.lastPasserId = [null, null];
+  world.lastPassClock = [0, 0];
+  world.lastShotSpeedKmh = 0;
+  world.commentary = 'KICKOFF — FLOODLIGHT CUP';
+  world.commentaryTimer = 2.4;
+  world.activePassArc = null;
+  world.gkDiveState = [null, null];
+  world.momentum = 0;
   world.stats = {
     passes: [0, 0],
+    passesCompleted: [0, 0],
     shots: [0, 0],
     shotsOnTarget: [0, 0],
+    xg: [0, 0],
     tackles: [0, 0],
     possessionTime: [0, 0],
   };
@@ -393,11 +450,31 @@ function executePass(world, passer, passAction) {
   world.shotCharge = 0;
 
   if (passAction.targetId !== undefined && world.aiMemory[passAction.targetId]) {
-    world.aiMemory[passAction.targetId].incomingPassTimer = 0.72;
+    world.aiMemory[passAction.targetId].incomingPassTimer = passAction.type === 'through' ? 0.95 : 0.72;
   }
+
+  world.activePassArc = {
+    fromX: passer.x,
+    fromY: passer.y,
+    toX: passAction.leadX,
+    toY: passAction.leadY,
+    team: passer.team,
+    targetId: passAction.targetId ?? null,
+    kind: passAction.type === 'through' ? 'through' : 'ground',
+    timer: 0.72,
+    maxTimer: 0.72,
+  };
 
   if (world.phase === 'playing') {
     world.stats.passes[passer.team] += 1;
+    world.lastPasserId[passer.team] = passer.id;
+    world.lastPassClock[passer.team] = world.elapsed;
+    const targetPlayer = passAction.targetId !== undefined ? world.players[passAction.targetId] : null;
+    if (passAction.type === 'through' && targetPlayer) {
+      setCommentary(world, `THROUGH BALL TO ${targetPlayer.name}!`, 2.2);
+    } else if (passer.team === 0 && targetPlayer) {
+      setCommentary(world, `${passer.name} -> ${targetPlayer.name}`, 1.6);
+    }
     world.events.push({
       type: 'pass',
       team: passer.team,
@@ -419,10 +496,10 @@ function executeShot(world, shooter, powerInput, targetX, targetY) {
   const oppGoalX = team.attackDir > 0 ? PITCH.right : PITCH.left;
   const distToTarget = Math.max(40, rawDir.len);
 
-  const speed = 585 + power * 360;
+  const speed = 595 + power * 370;
   const closeDamp = clamp(distToTarget / 215, 0.56, 1.0);
   const overcook = Math.max(0, power - 0.78);
-  const vz = (82 + power * 156 + overcook * 210) * closeDamp;
+  const vz = (118 + power * 185 + overcook * 180) * closeDamp;
 
   // Measure nearby defender pressure so rushed or full-blast shots risk spraying wide or grazing the woodwork.
   let minOppDist = Infinity;
@@ -478,12 +555,33 @@ function executeShot(world, shooter, powerInput, targetX, targetY) {
     }
   }
 
+  const shotSpeedKmh = Math.round(74 + power * 42);
+  world.lastShotSpeedKmh = shotSpeedKmh;
+  world.activePassArc = null;
+
   if (world.phase === 'playing') {
     world.stats.shots[shooter.team] += 1;
+    const distFactor = clamp(1 - distToTarget / 420, 0.08, 0.92);
+    const angleFactor = clamp(1 - Math.abs(shooter.y - PITCH.cy) / 260, 0.35, 1.0);
+    const shotXg = Number((0.04 + distFactor * angleFactor * (onTarget ? 0.34 : 0.14)).toFixed(2));
+    world.stats.xg[shooter.team] = Number((world.stats.xg[shooter.team] + shotXg).toFixed(2));
     if (onTarget) {
       world.stats.shotsOnTarget[shooter.team] += 1;
+      const oppTeam = 1 - shooter.team;
+      const oppGk = world.players[oppTeam * 5];
+      if (oppGk) {
+        const diveDir = targetY >= oppGk.y ? 1 : -1;
+        world.gkDiveState[oppTeam] = { dir: diveDir, timer: 0.45, stretch: 1.0 };
+      }
+      setCommentary(
+        world,
+        Math.abs(spin) > 0.7 ? `CURLED STRIKE! ${shotSpeedKmh} KM/H` : `RISING DRIVE! ${shotSpeedKmh} KM/H`,
+        2.3
+      );
+    } else {
+      setCommentary(world, `${shooter.name} STRIKES (${shotSpeedKmh} KM/H)`, 1.9);
     }
-    world.crowdExcitement = clamp(world.crowdExcitement + 0.15 + power * 0.2, 0, 1);
+    world.crowdExcitement = clamp(world.crowdExcitement + 0.18 + power * 0.22, 0, 1);
     world.cameraShake = Math.max(world.cameraShake, 1.4 + power * 2.1);
     world.events.push({
       type: 'shot',
@@ -495,7 +593,7 @@ function executeShot(world, shooter, powerInput, targetX, targetY) {
   }
 
   const flashColors = [team.jersey, team.jerseyAlt, '#ffffff'];
-  spawnParticles(world, ball.x, ball.y, 4, 7, flashColors, 65, 190, 0.16, 0.35, 2.2, 4.2, 110, 'spark');
+  spawnParticles(world, ball.x, ball.y, 4, 9, flashColors, 65, 195, 0.16, 0.38, 2.2, 4.4, 115, 'spark');
 }
 
 function triggerLungeTackle(world, player) {
@@ -830,8 +928,12 @@ function onGoalScored(world, scoringTeam, goalSide) {
   world.shotCharge = 0;
 
   const gx = goalSide === 0 ? PITCH.left - 14 : PITCH.right + 14;
-  const colors = [team.jersey, team.jerseyAlt, '#ffffff', '#fde047'];
-  spawnParticles(world, gx, ball.y, Math.max(8, ball.z), 34, colors, 80, 310, 0.38, 0.95, 2.5, 5.5, 220, 'confetti');
+  const colors = [team.jersey, team.accent || team.jerseyAlt, '#ffffff', '#fde047'];
+  spawnParticles(world, gx, ball.y, Math.max(8, ball.z), 42, colors, 85, 325, 0.45, 1.15, 2.8, 6.2, 235, 'confetti');
+  // Corner pyro flares near attacking corners.
+  const pyroX = goalSide === 0 ? PITCH.left + 12 : PITCH.right - 12;
+  spawnParticles(world, pyroX, PITCH.top + 10, 6, 16, [team.jersey, '#fde047', '#ffffff'], 45, 160, 0.45, 1.0, 2.5, 5.2, 240, 'pyro');
+  spawnParticles(world, pyroX, PITCH.bottom - 10, 6, 16, [team.jersey, '#fde047', '#ffffff'], 45, 160, 0.45, 1.0, 2.5, 5.2, 240, 'pyro');
 
   if (world.phase === 'title') {
     // Keep attract showcase lively with clean 0-0 score and no goal banner freeze.
@@ -848,16 +950,42 @@ function onGoalScored(world, scoringTeam, goalSide) {
   const scorer = world.players[scorerId];
   const scorerName = scorer ? scorer.name : team.abbr;
 
+  let assistName = null;
+  const passId = world.lastPasserId?.[scoringTeam];
+  if (
+    passId !== null &&
+    passId !== undefined &&
+    passId !== scorerId &&
+    world.elapsed - (world.lastPassClock?.[scoringTeam] || 0) <= 5.5
+  ) {
+    assistName = world.players[passId]?.name || null;
+  }
+  const topCorner = Math.abs(ball.y - PITCH.cy) > GOAL.height * 0.25 || ball.z > 14;
+  const speedKmh = world.lastShotSpeedKmh || 94;
+  const clockElapsed = Math.max(0, Math.round(world.matchDuration - world.clockRemaining));
+  world.goalLog.push({
+    team: scoringTeam,
+    scorer: scorerName,
+    scorerNum: scorer ? scorer.num : 9,
+    assist: assistName,
+    clockElapsed,
+    speedKmh,
+    topCorner,
+  });
+
   world.goalTeam = scoringTeam;
   world.goalScorerName = scorerName;
   world.goalBannerTimer = TIMERS.goalCelebration;
   world.kickoffTeam = 1 - scoringTeam;
   world.phase = 'goal';
+  setCommentary(world, `GOAL! ${scorerName} (${speedKmh} KM/H)`, 3.2);
 
   world.events.push({
     type: 'goal',
     team: scoringTeam,
     scorerName,
+    assistName,
+    speedKmh,
     score: [world.score[0], world.score[1]],
   });
 }
@@ -914,8 +1042,10 @@ function checkGoalkeeperSavesAndBallPickups(world) {
         gk.vx = parryDir.x * 165;
         gk.vy = parryDir.y * 235;
         gk.kickCooldown = TIMERS.saveCooldown;
+        world.gkDiveState[teamId] = { dir: sideSign, timer: 0.45, stretch: 1.0 };
 
         if (world.phase === 'playing') {
+          setCommentary(world, `DIVING SAVE BY ${gk.name}!`, 2.1);
           world.events.push({ type: 'save', team: gk.team, playerId: gk.id, x: ball.x, y: ball.y });
           world.crowdExcitement = clamp(world.crowdExcitement + 0.45, 0, 1);
         }
@@ -979,6 +1109,15 @@ function checkGoalkeeperSavesAndBallPickups(world) {
   }
 
   // Clean reception!
+  if (
+    world.phase === 'playing' &&
+    ball.ownerId === null &&
+    ball.lastTouchTeam === bestCollector.team &&
+    ball.lastTouchId !== bestCollector.id
+  ) {
+    world.stats.passesCompleted[bestCollector.team] += 1;
+  }
+  world.activePassArc = null;
   ball.ownerId = bestCollector.id;
   ball.lastTouchId = bestCollector.id;
   ball.lastTouchTeam = bestCollector.team;
@@ -1162,7 +1301,20 @@ function stepActivePlay(world, dt, controls, allowEdgeInputs) {
     world.passTargetId = bestPass.target.id;
   }
 
-  // Handle manual player switch on Team 0 when not controlling the active ball carrier.
+  // Handle tactical stance change, team press, and manual player switch on Team 0.
+  if (!isTitle && allowEdgeInputs && controls.stanceChange) {
+    setTacticalStance(world, 0, controls.stanceChange);
+  }
+
+  const owner = world.ball.ownerId !== null ? world.players[world.ball.ownerId] : null;
+  if (!isTitle && controls.teamPressHeld && (!owner || owner.team !== 0)) {
+    world.teamPressActive = true;
+    world.teamPressId = selectSecondManPresser(world, 0, world.activePlayerId);
+  } else {
+    world.teamPressActive = false;
+    world.teamPressId = null;
+  }
+
   if (!isTitle && allowEdgeInputs && controls.switchPressed) {
     if (world.ball.ownerId !== world.activePlayerId) {
       world.activePlayerId = selectClosestSwitchPlayer(world, 0, world.activePlayerId);
@@ -1190,6 +1342,7 @@ function stepActivePlay(world, dt, controls, allowEdgeInputs) {
       if (p.hasBall) {
         const shootHeld = Boolean(controls.shootHeld);
         const shootReleased = allowEdgeInputs && Boolean(controls.shootReleased);
+        const throughPressed = allowEdgeInputs && Boolean(controls.throughPressed);
         const passPressed = allowEdgeInputs && Boolean(controls.passPressed);
 
         if (shootHeld) {
@@ -1217,6 +1370,11 @@ function stepActivePlay(world, dt, controls, allowEdgeInputs) {
             aimY: controlAim.shotTargetY,
             power: Math.max(0.32, world.shotCharge),
           };
+        } else if (throughPressed && p.kickCooldown <= 0) {
+          const throughAction = findThroughBallTarget(world, p, controlAim.passDir.x, controlAim.passDir.y);
+          if (throughAction) {
+            action = throughAction;
+          }
         } else if (passPressed && p.kickCooldown <= 0) {
           const target =
             findBestPassTarget(world, p, controlAim.passDir.x, controlAim.passDir.y, true)?.target ||
@@ -1251,7 +1409,7 @@ function stepActivePlay(world, dt, controls, allowEdgeInputs) {
   for (let i = 0; i < pendingKicks.length; i++) {
     const { player, action } = pendingKicks[i];
     if (!player.hasBall) continue;
-    if (action.type === 'pass') {
+    if (action.type === 'pass' || action.type === 'through') {
       executePass(world, player, action);
     } else if (action.type === 'shot') {
       executeShot(world, player, action.power, action.aimX, action.aimY);
@@ -1268,6 +1426,25 @@ function stepSingleSubframe(world, dt, controls, allowEdgeInputs) {
   world.netRipple[1] = damp(world.netRipple[1], 0, 2.8, dt);
   world.crowdExcitement = damp(world.crowdExcitement, 0.24, 0.45, dt);
   world.cameraShake = damp(world.cameraShake, 0, 12, dt);
+  if (world.commentaryTimer > 0) {
+    world.commentaryTimer = Math.max(0, world.commentaryTimer - dt);
+  }
+  if (world.activePassArc) {
+    world.activePassArc.timer -= dt;
+    if (world.activePassArc.timer <= 0) {
+      world.activePassArc = null;
+    }
+  }
+  for (let side = 0; side < 2; side++) {
+    const dive = world.gkDiveState?.[side];
+    if (dive) {
+      dive.timer -= dt;
+      if (dive.timer <= 0) {
+        world.gkDiveState[side] = null;
+      }
+    }
+  }
+  world.momentum = damp(world.momentum || 0, computeMomentum(world), 3.0, dt);
   stepParticles(world, dt);
 
   if (world.phase === 'kickoff') {

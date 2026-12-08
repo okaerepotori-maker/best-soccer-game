@@ -11,6 +11,7 @@ import {
   pointToSegmentDistSq,
   worldRand,
 } from './math.js';
+import { computeFormationAnchor, getStanceProfile } from './tactics.js';
 
 /**
  * Compute lane openness [0..1] for segment A -> B against all opponents of `teamId`.
@@ -214,7 +215,10 @@ export function evaluateTeamTactics(world, teamId) {
     }
   }
 
-  return { inPossession, presserId, coverId, owner };
+  const stanceId = world.tactics?.[teamId] || 'balanced';
+  const stance = getStanceProfile(stanceId);
+
+  return { inPossession, presserId, coverId, owner, stance };
 }
 
 function decideGoalkeeperAI(world, gk, dt) {
@@ -415,8 +419,10 @@ function decideOffBallAI(world, player, tactics) {
   const ownGoalX = team.attackDir > 0 ? PITCH.left : PITCH.right;
   const oppGoalX = team.attackDir > 0 ? PITCH.right : PITCH.left;
 
-  const isPresser = player.id === tactics.presserId;
-  const isCover = player.id === tactics.coverId;
+  const isTeamPressMan = player.team === 0 && world.teamPressActive && world.teamPressId === player.id;
+  const isPresser = player.id === tactics.presserId || isTeamPressMan;
+  const isCover = player.id === tactics.coverId && !isTeamPressMan;
+  const stance = tactics.stance || getStanceProfile(world.tactics?.[player.team]);
   const receivingPass = mem.incomingPassTimer > 0 && ball.ownerId === null;
 
   // Priority 1: Chase incoming pass or loose ball as presser.
@@ -427,12 +433,12 @@ function decideOffBallAI(world, player, tactics) {
     return {
       moveX: toIntercept.x,
       moveY: toIntercept.y,
-      sprint: toIntercept.len > 28 && player.stamina > 0.15,
+      sprint: toIntercept.len > 26 && player.stamina > (isTeamPressMan ? 0.1 : 0.15),
       action: null,
     };
   }
 
-  // Priority 2: Press opponent ball-carrier.
+  // Priority 2: Press opponent ball-carrier (including second-man press when F is active).
   if (!tactics.inPossession && isPresser && tactics.owner) {
     const carrier = tactics.owner;
     const dCarrier = dist(player.x, player.y, carrier.x, carrier.y);
@@ -441,14 +447,15 @@ function decideOffBallAI(world, player, tactics) {
     const toTarget = normalize(targetX - player.x, targetY - player.y);
 
     let action = null;
-    if (dCarrier < 42 && dCarrier > 18 && mem.tackleCooldown <= 0 && player.kickCooldown <= 0) {
+    const tackleReach = 42 * (stance.pressMult >= 1.2 ? 1.1 : 1.0);
+    if (dCarrier < tackleReach && dCarrier > 18 && mem.tackleCooldown <= 0 && player.kickCooldown <= 0) {
       action = { type: 'tackle' };
     }
 
     return {
       moveX: toTarget.x,
       moveY: toTarget.y,
-      sprint: dCarrier > 32 && player.stamina > 0.2,
+      sprint: dCarrier > 28 && player.stamina > (isTeamPressMan ? 0.12 : 0.2),
       action,
     };
   }
@@ -472,36 +479,38 @@ function decideOffBallAI(world, player, tactics) {
     };
   }
 
-  // Priority 4: Dynamic attack or defensive zonal formation shape.
+  // Priority 4: Dynamic attack or defensive zonal formation shape weighted by tactical stance.
+  const anchor = computeFormationAnchor(world, player, stance, tactics.inPossession);
   const ballProgress = ((ball.x - PITCH.cx) / (PITCH.width * 0.5)) * team.attackDir; // [-1..1]
-  let targetX = player.homeX;
-  let targetY = player.homeY;
+  let targetX = anchor.x;
+  let targetY = anchor.y;
 
   if (tactics.inPossession && tactics.owner) {
     const carrier = tactics.owner;
+    const runBonus = (stance.runAggression - 1.0) * 95;
     if (player.role === 'DEF') {
-      targetX = player.homeX + team.attackDir * clamp(ballProgress * 165 + 75, -45, 195);
+      targetX = player.homeX + team.attackDir * clamp(ballProgress * 165 + 75 + stance.lineShift * 0.5, -45, 215);
       targetY = lerp(PITCH.cy, ball.y, 0.42);
     } else if (player.role === 'MID') {
-      targetX = clamp(carrier.x + team.attackDir * 140, PITCH.left + 210, PITCH.right - 190);
+      targetX = clamp(carrier.x + team.attackDir * (140 + runBonus * 0.5), PITCH.left + 210, PITCH.right - 190);
       const offsetSide = carrier.y >= PITCH.cy ? -135 : 135;
       targetY = clamp(PITCH.cy + offsetSide, PITCH.top + 72, PITCH.bottom - 72);
     } else if (player.role === 'WING') {
-      targetX = clamp(carrier.x + team.attackDir * 215, PITCH.left + 250, PITCH.right - 115);
+      targetX = clamp(carrier.x + team.attackDir * (215 + runBonus), PITCH.left + 250, PITCH.right - 108);
       const wideY = ball.y >= PITCH.cy ? PITCH.top + 68 : PITCH.bottom - 68;
       targetY = lerp(player.homeY, wideY, 0.72);
     } else if (player.role === 'FWD') {
-      const boxEdgeX = oppGoalX - team.attackDir * 145;
+      const boxEdgeX = oppGoalX - team.attackDir * 135;
       targetX =
         team.attackDir > 0
-          ? clamp(Math.max(carrier.x + 175, PITCH.cx + 120), PITCH.cx + 90, boxEdgeX)
-          : clamp(Math.min(carrier.x - 175, PITCH.cx - 120), boxEdgeX, PITCH.cx - 90);
+          ? clamp(Math.max(carrier.x + 175 + runBonus, PITCH.cx + 120), PITCH.cx + 90, boxEdgeX)
+          : clamp(Math.min(carrier.x - 175 - runBonus, PITCH.cx - 120), boxEdgeX, PITCH.cx - 90);
       const farSideOffset = carrier.y > PITCH.cy ? -74 : 74;
       targetY = clamp(PITCH.cy + farSideOffset, GOAL.top - 42, GOAL.bottom + 42);
     }
   } else {
-    // Compact defensive shape shifted toward ball.
-    const shiftX = team.attackDir * clamp(ballProgress * 145 - 65, -175, 95);
+    // Compact defensive shape shifted toward ball + tactical line shift.
+    const shiftX = team.attackDir * clamp(ballProgress * 145 - 65 + stance.lineShift * 0.75, -185, 130);
     targetX = player.homeX + shiftX;
     targetY = lerp(player.homeY, ball.y, 0.34);
   }

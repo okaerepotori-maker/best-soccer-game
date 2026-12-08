@@ -2,7 +2,8 @@
 
 import { decidePlayerAI, evaluateTeamTactics } from './ai.js';
 import { DEFAULT_SEED, GOAL, PITCH } from './config.js';
-import { consumeEvents, createWorld, startMatch, stepWorld } from './engine.js';
+import { consumeEvents, createWorld, setTacticalStance, startMatch, stepWorld } from './engine.js';
+import { findThroughBallTarget } from './tactics.js';
 
 const FIXED_DT = 1 / 60;
 const VALID_SHOTS = new Set(['cover', 'play', 'goal', 'end']);
@@ -35,9 +36,11 @@ function pilotControls(world, dt, state) {
   const { moveX, moveY, sprint, action } = ai;
 
   let passPressed = false;
+  let throughPressed = false;
   let shootHeld = false;
   let shootReleased = false;
   let switchPressed = false;
+  let teamPressHeld = false;
   let aimX = null;
   let aimY = null;
 
@@ -60,7 +63,7 @@ function pilotControls(world, dt, state) {
         shootReleased = true;
       } else {
         state.chargingAim = { x: aimX, y: aimY };
-        state.targetPower = Math.min(0.65, Math.max(0.32, action.power * 0.65));
+        state.targetPower = Math.min(0.68, Math.max(0.36, action.power * 0.68));
         shootHeld = true;
       }
     } else if (action?.type === 'pass') {
@@ -76,53 +79,121 @@ function pilotControls(world, dt, state) {
     const owner = world.ball.ownerId !== null ? world.players[world.ball.ownerId] : null;
     if (owner && owner.team === 0 && owner.id !== world.activePlayerId) {
       switchPressed = true;
+    } else if (owner && owner.team === 1) {
+      teamPressHeld = true;
     }
   }
 
-  return { moveX, moveY, sprint, passPressed, shootHeld, shootReleased, switchPressed, aimX, aimY };
+  return {
+    moveX,
+    moveY,
+    sprint,
+    passPressed,
+    throughPressed,
+    shootHeld,
+    shootReleased,
+    switchPressed,
+    teamPressHeld,
+    aimX,
+    aimY,
+  };
 }
 
 function buildCoverShot() {
-  const world = createWorld(DEFAULT_SEED);
-  for (let i = 0; i < 240; i += 1) {
-    stepWorld(world, FIXED_DT, {});
+  const world = createWorld(2026);
+  startMatch(world);
+  setTacticalStance(world, 0, 'press');
+  const state = {};
+
+  for (let t = 0; t < 6200; t += 1) {
+    const controls = world.phase === 'playing' ? pilotControls(world, FIXED_DT, state) : {};
+    stepWorld(world, FIXED_DT, controls);
     consumeEvents(world);
+
+    const ap = world.players[world.activePlayerId];
+    const hasScore = world.score[0] + world.score[1] >= 1;
+    if (
+      world.phase === 'playing' &&
+      hasScore &&
+      world.clockRemaining <= 95 &&
+      ap.hasBall &&
+      ap.x > PITCH.cx + 60 &&
+      ap.x < PITCH.right - 105 &&
+      nearestOpponentDist(world, ap) > 44
+    ) {
+      const targetY = ap.y >= PITCH.cy ? GOAL.top + 20 : GOAL.bottom - 20;
+      for (let k = 0; k < 12 && world.players[world.activePlayerId].hasBall; k += 1) {
+        stepWorld(world, FIXED_DT, {
+          moveX: 0.7,
+          moveY: 0,
+          sprint: false,
+          shootHeld: true,
+          aimX: PITCH.right,
+          aimY: targetY,
+        });
+        consumeEvents(world);
+        if (nearestOpponentDist(world, world.players[world.activePlayerId]) < 36) break;
+      }
+      if (world.players[world.activePlayerId].hasBall) {
+        stepWorld(world, FIXED_DT, {
+          shootReleased: true,
+          aimX: PITCH.right,
+          aimY: targetY,
+        });
+        consumeEvents(world);
+      }
+      if (world.ball.ownerId === null) {
+        for (let f = 0; f < 8; f += 1) {
+          stepWorld(world, FIXED_DT, {});
+          consumeEvents(world);
+          if (world.ball.ownerId !== null || world.phase !== 'playing') break;
+        }
+      }
+      if (world.phase === 'playing' && world.ball.ownerId === null && world.ball.z > 8) {
+        break;
+      }
+    }
   }
+
   return world;
 }
 
 function buildPlayShot() {
   const world = createWorld(DEFAULT_SEED);
   startMatch(world);
+  setTacticalStance(world, 0, 'balanced');
   const state = {};
 
-  for (let t = 0; t < 2400; t += 1) {
+  for (let t = 0; t < 3600; t += 1) {
     const controls = world.phase === 'playing' ? pilotControls(world, FIXED_DT, state) : {};
     stepWorld(world, FIXED_DT, controls);
     consumeEvents(world);
 
     const ap = world.players[world.activePlayerId];
-    const inClockWindow = world.clockRemaining >= 90 && world.clockRemaining <= 105;
     if (
       world.phase === 'playing' &&
-      inClockWindow &&
+      world.clockRemaining <= 108 &&
       ap.hasBall &&
-      ap.x > PITCH.cx + 25 &&
-      nearestOpponentDist(world, ap) > 90
+      ap.x > PITCH.left + 220 &&
+      ap.x < PITCH.cx + 110
     ) {
-      for (let k = 0; k < 14; k += 1) {
+      const tb = findThroughBallTarget(world, ap, 1, 0);
+      if (tb && Math.hypot(tb.leadX - ap.x, tb.leadY - ap.y) > 130) {
         stepWorld(world, FIXED_DT, {
-          moveX: 0.9,
-          moveY: 0.25,
-          sprint: false,
-          shootHeld: true,
-          aimX: PITCH.right,
-          aimY: GOAL.top + 24,
+          moveX: 1,
+          moveY: 0,
+          throughPressed: true,
+          aimX: tb.leadX,
+          aimY: tb.leadY,
         });
         consumeEvents(world);
-      }
-      if (world.phase === 'playing' && world.players[world.activePlayerId].hasBall) {
-        break;
+        for (let f = 0; f < 6; f += 1) {
+          stepWorld(world, FIXED_DT, { teamPressHeld: false });
+          consumeEvents(world);
+        }
+        if (world.phase === 'playing' && world.ball.ownerId === null && world.activePassArc) {
+          break;
+        }
       }
     }
   }
@@ -133,6 +204,7 @@ function buildPlayShot() {
 function buildGoalShot() {
   const world = createWorld(2026);
   startMatch(world);
+  setTacticalStance(world, 0, 'press');
   const state = {};
 
   for (let t = 0; t < 6000; t += 1) {
@@ -141,7 +213,7 @@ function buildGoalShot() {
     consumeEvents(world);
 
     if (world.phase === 'goal' && world.goalTeam === 0) {
-      for (let k = 0; k < 6; k += 1) {
+      for (let k = 0; k < 8; k += 1) {
         stepWorld(world, FIXED_DT, {});
         consumeEvents(world);
       }
@@ -153,7 +225,7 @@ function buildGoalShot() {
 }
 
 function buildEndShot() {
-  const world = createWorld(DEFAULT_SEED);
+  const world = createWorld(2025);
   startMatch(world);
   const state = {};
 

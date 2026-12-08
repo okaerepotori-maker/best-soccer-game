@@ -30,6 +30,7 @@ export const TEAMS = [
     name: 'SOLARIS FC',
     abbr: 'SOL',
     jersey: '#f59e0b',
+    accent: '#dc2626',
     jerseyAlt: '#fef3c7',
     shorts: '#1e293b',
     gkJersey: '#10b981',
@@ -40,12 +41,40 @@ export const TEAMS = [
     name: 'VESPERA UTD',
     abbr: 'VES',
     jersey: '#38bdf8',
+    accent: '#1d4ed8',
     jerseyAlt: '#e0f2fe',
     shorts: '#0f172a',
     gkJersey: '#f43f5e',
     attackDir: -1,
   },
 ];
+
+export const TACTICAL_STANCES = {
+  balanced: {
+    id: 'balanced',
+    label: 'BALANCED',
+    key: '1',
+    pressMult: 1.0,
+    lineShift: 0,
+    runAggression: 1.0,
+  },
+  press: {
+    id: 'press',
+    label: 'HIGH PRESS',
+    key: '2',
+    pressMult: 1.32,
+    lineShift: 62,
+    runAggression: 1.18,
+  },
+  counter: {
+    id: 'counter',
+    label: 'COUNTER',
+    key: '3',
+    pressMult: 0.78,
+    lineShift: -58,
+    runAggression: 1.35,
+  },
+};
 
 export const MATCH_DURATION = 120;
 export const DEFAULT_SEED = 20261208;
@@ -79,8 +108,8 @@ export const ROLE_STATS = {
 };
 
 export const PHYSICS = {
-  playerRadius: 13,
-  ballRadius: 6.5,
+  playerRadius: 14.5,
+  ballRadius: 7.5,
   postRadius: 6,
   crossbarRadius: 5.5,
   dribbleDist: 15.5,

@@ -2,7 +2,7 @@
 
 import { createAudio } from './audio.js';
 import { CANVAS_HEIGHT, CANVAS_WIDTH } from './config.js';
-import { consumeEvents, createWorld, startMatch, stepWorld, togglePause } from './engine.js';
+import { consumeEvents, createWorld, setTacticalStance, startMatch, stepWorld, togglePause } from './engine.js';
 import { createInput } from './input.js';
 import { getButtonRects, renderMatch } from './render.js';
 import { createShotState, resolveShotParam } from './shots.js';
@@ -103,7 +103,10 @@ function bootstrap() {
         hitTest(rects.kickoff, x, y) ||
         hitTest(rects.rematch, x, y) ||
         hitTest(rects.resume, x, y) ||
-        hitTest(rects.restart, x, y)
+        hitTest(rects.restart, x, y) ||
+        hitTest(rects.stanceBalanced, x, y) ||
+        hitTest(rects.stancePress, x, y) ||
+        hitTest(rects.stanceCounter, x, y)
       );
     },
     onPointerClick: (x, y) => {
@@ -115,6 +118,21 @@ function bootstrap() {
         syncSrStatus(world);
         return true;
       }
+      if (hitTest(rects.stanceBalanced, x, y)) {
+        setTacticalStance(world, 0, 'balanced');
+        audio.playEvent('ui');
+        return true;
+      }
+      if (hitTest(rects.stancePress, x, y)) {
+        setTacticalStance(world, 0, 'press');
+        audio.playEvent('ui');
+        return true;
+      }
+      if (hitTest(rects.stanceCounter, x, y)) {
+        setTacticalStance(world, 0, 'counter');
+        audio.playEvent('ui');
+        return true;
+      }
       if (hitTest(rects.kickoff, x, y) || hitTest(rects.rematch, x, y) || hitTest(rects.restart, x, y)) {
         beginMatch();
         return true;
@@ -124,6 +142,11 @@ function bootstrap() {
         return true;
       }
       return false;
+    },
+    onSetStance: (stanceId) => {
+      audio.unlock();
+      setTacticalStance(world, 0, stanceId);
+      audio.playEvent('ui');
     },
     onToggleMute: () => {
       audio.unlock();
